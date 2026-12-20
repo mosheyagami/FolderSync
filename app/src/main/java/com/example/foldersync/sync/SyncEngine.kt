@@ -1,0 +1,244 @@
+package com.example.foldersync.sync
+
+import android.content.Context
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.security.MessageDigest
+
+data class SyncProgress(
+    val currentFile: String,
+    val copied: Int,
+    val replaced: Int,
+    val skipped: Int,
+    val failed: Int
+)
+
+data class SyncResult(
+    val copied: Int,
+    val replaced: Int,
+    val skipped: Int,
+    val failed: Int,
+    val errors: List<String>
+)
+
+class SyncEngine(private val context: Context) {
+    private var copied = 0
+    private var replaced = 0
+    private var skipped = 0
+    private var failed = 0
+    private val errors = mutableListOf<String>()
+
+    suspend fun sync(
+        sourceUri: Uri,
+        destinationUri: Uri,
+        mirrorMode: Boolean = false,
+        onProgress: suspend (SyncProgress) -> Unit
+    ): SyncResult = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        copied = 0
+        replaced = 0
+        skipped = 0
+        failed = 0
+        errors.clear()
+
+        if (sourceUri == destinationUri || foldersOverlap(sourceUri, destinationUri)) {
+            throw IllegalArgumentException("Source and destination folders must be different and non-overlapping.")
+        }
+
+        val source = DocumentFile.fromTreeUri(context, sourceUri)
+            ?: throw IllegalArgumentException("Source folder is not available.")
+        val destination = DocumentFile.fromTreeUri(context, destinationUri)
+            ?: throw IllegalArgumentException("Destination folder is not available.")
+
+        if (!source.exists() || !source.isDirectory) {
+            throw IllegalArgumentException("Source folder is not available.")
+        }
+        if (!destination.exists() || !destination.isDirectory) {
+            throw IllegalArgumentException("Destination folder is not available.")
+        }
+
+        scanAndSync(source, destination, mirrorMode, onProgress)
+        SyncResult(copied, replaced, skipped, failed, errors.toList())
+    }
+
+    private suspend fun scanAndSync(
+        source: DocumentFile,
+        destination: DocumentFile,
+        mirrorMode: Boolean,
+        onProgress: suspend (SyncProgress) -> Unit
+    ) {
+        currentCoroutineContext().ensureActive()
+        val destinationChildren = destination.listFiles().associateBy { it.name }
+        val sourceNames = source.listFiles().mapNotNull { it.name }.toSet()
+
+        source.listFiles().forEach { sourceEntry ->
+            currentCoroutineContext().ensureActive()
+            val name = sourceEntry.name ?: return@forEach
+            if (sourceEntry.isDirectory) {
+                val existing = destinationChildren[name]
+                val destinationDirectory = when {
+                    existing?.isDirectory == true -> existing
+                    existing == null -> destination.createDirectory(name)
+                    else -> null
+                }
+                if (destinationDirectory == null) {
+                    recordFailure("$name: destination entry is not a folder.")
+                    publishProgress(name, onProgress)
+                } else {
+                    scanAndSync(sourceEntry, destinationDirectory, mirrorMode, onProgress)
+                }
+            } else if (sourceEntry.isFile) {
+                publishProgress(name, onProgress)
+                syncFile(sourceEntry, destinationChildren[name], destination, name, onProgress)
+            }
+        }
+
+        if (mirrorMode) {
+            destination.listFiles().forEach { destinationEntry ->
+                currentCoroutineContext().ensureActive()
+                val name = destinationEntry.name
+                if (name != null && name !in sourceNames && !name.startsWith(".foldersync-")) {
+                    if (!destinationEntry.delete()) {
+                        recordFailure("$name: could not delete mirror entry.")
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun syncFile(
+        source: DocumentFile,
+        destinationEntry: DocumentFile?,
+        destinationDirectory: DocumentFile,
+        name: String,
+        onProgress: suspend (SyncProgress) -> Unit
+    ) {
+        try {
+            currentCoroutineContext().ensureActive()
+            if (destinationEntry == null) {
+                val created = destinationDirectory.createFile(
+                    source.type ?: "application/octet-stream",
+                    name
+                ) ?: throw IOException("Could not create $name")
+                copyAndVerify(source, created)
+                copied++
+            } else if (!destinationEntry.isFile) {
+                throw IOException("Destination $name is not a file.")
+            } else {
+                val sourceHash = sha256(source)
+                    ?: throw IOException("Could not read source file.")
+                val destinationHash = sha256(destinationEntry)
+                    ?: throw IOException("Could not read destination file.")
+                val differs = source.length() != destinationEntry.length() ||
+                    sourceHash != destinationHash
+                if (!differs) {
+                    skipped++
+                } else {
+                    replaceAndVerify(source, destinationEntry)
+                    replaced++
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            recordFailure("$name: ${e.message ?: e.javaClass.simpleName}")
+        }
+        publishProgress(name, onProgress)
+    }
+
+    private fun copyAndVerify(source: DocumentFile, destination: DocumentFile) {
+        val sourceHash = sha256(source)
+        context.contentResolver.openInputStream(source.uri)?.use { input ->
+            context.contentResolver.openOutputStream(destination.uri, "w")?.use { output ->
+                input.copyTo(output)
+            } ?: throw IOException("Could not open destination for writing.")
+        } ?: throw IOException("Could not open source for reading.")
+
+        if (sha256(destination) != sourceHash) {
+            throw IOException("Copied file failed verification.")
+        }
+    }
+
+    private fun replaceAndVerify(source: DocumentFile, destination: DocumentFile) {
+        val sourceHash = sha256(source)
+        val backup = destination.parentFile?.createFile("application/octet-stream", ".foldersync-${destination.name}")
+
+        try {
+            if (backup != null) {
+                copyFile(destination, backup)
+            }
+            context.contentResolver.openInputStream(source.uri)?.use { input ->
+                context.contentResolver.openOutputStream(destination.uri, "wt")?.use { output ->
+                    input.copyTo(output)
+                } ?: throw IOException("Could not open destination for writing.")
+            } ?: throw IOException("Could not open source for reading.")
+
+            if (sha256(destination) != sourceHash) {
+                throw IOException("Replacement failed verification.")
+            }
+        } catch (e: Exception) {
+            if (backup != null && backup.exists()) {
+                try {
+                    copyFile(backup, destination)
+                } catch (_: Exception) {
+                    // Preserve the backup if restoration is not possible.
+                }
+            }
+            throw e
+        } finally {
+            backup?.delete()
+        }
+    }
+
+    private fun copyFile(source: DocumentFile, destination: DocumentFile) {
+        context.contentResolver.openInputStream(source.uri)?.use { input ->
+            context.contentResolver.openOutputStream(destination.uri, "w")?.use { output ->
+                input.copyTo(output)
+            } ?: throw IOException("Could not open destination for writing.")
+        } ?: throw IOException("Could not open source for reading.")
+    }
+
+    private fun sha256(file: DocumentFile): String? {
+        val digest = MessageDigest.getInstance("SHA-256")
+        return try {
+            context.contentResolver.openInputStream(file.uri)?.use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) digest.update(buffer, 0, read)
+                }
+            } ?: return null
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun publishProgress(
+        currentFile: String,
+        onProgress: suspend (SyncProgress) -> Unit
+    ) {
+        withContext(Dispatchers.Main) {
+            onProgress(
+                SyncProgress(currentFile, copied, replaced, skipped, failed)
+            )
+        }
+    }
+
+    private fun recordFailure(message: String) {
+        failed++
+        errors.add(message)
+    }
+
+    private fun foldersOverlap(first: Uri, second: Uri): Boolean {
+        val a = first.toString().trimEnd('/')
+        val b = second.toString().trimEnd('/')
+        return a != b && (a.startsWith("$b/") || b.startsWith("$a/"))
+    }
+}
