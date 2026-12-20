@@ -40,6 +40,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -61,6 +62,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
+import com.example.foldersync.sync.SyncPlan
+import com.example.foldersync.sync.SyncPlanAction
 import com.example.foldersync.sync.SyncEngine
 import com.example.foldersync.ui.theme.FolderSyncTheme
 import kotlinx.coroutines.Job
@@ -125,6 +128,10 @@ fun FolderSyncDashboard() {
     var syncStatus by remember { mutableStateOf(initialStatus(sourceUri, destinationUri)) }
     var syncProgress by remember { mutableStateOf("") }
     var showPreview by remember { mutableStateOf(false) }
+    var syncPlan by remember { mutableStateOf<SyncPlan?>(null) }
+    var isPlanning by remember { mutableStateOf(false) }
+    var showAllPlanItems by remember { mutableStateOf(false) }
+    var mirrorDeleteConfirmation by remember { mutableStateOf("") }
     var history by remember { mutableStateOf(loadHistory(preferences)) }
     var syncJob by remember { mutableStateOf<Job?>(null) }
 
@@ -232,24 +239,80 @@ fun FolderSyncDashboard() {
         }
     }
 
+    fun preparePreview() {
+        val source = sourceUri
+        val destination = destinationUri
+        if (source == null || destination == null || isPlanning) return
+        scope.launch {
+            isPlanning = true
+            mirrorDeleteConfirmation = ""
+            showAllPlanItems = false
+            try {
+                syncPlan = SyncEngine(context).buildPlan(source, destination, mirrorMode)
+                showPreview = true
+            } catch (e: Exception) {
+                syncStatus = e.message ?: "Could not build sync preview."
+                showPreview = false
+            } finally {
+                isPlanning = false
+            }
+        }
+    }
+
     if (showPreview) {
+        val plan = syncPlan
         AlertDialog(
             onDismissRequest = { showPreview = false },
             title = { Text(if (mirrorMode) "Confirm mirror sync" else "Sync preview") },
             text = {
-                Text(
-                    if (mirrorMode) {
-                        "Mirror mode will delete destination files and folders absent from the source. Source files will not be changed."
-                    } else {
-                        "Update Destination will copy missing files, replace changed files and preserve unrelated destination content."
+                if (plan == null) {
+                    Text("Building preview...")
+                } else {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Text(
+                            if (mirrorMode) {
+                                "Mirror mode quarantines destination items absent from the source instead of permanently deleting them."
+                            } else {
+                                "Update Destination will copy missing files, replace changed files and preserve unrelated destination content."
+                            }
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text("To copy: ${plan.copies.size}")
+                        Text("To replace: ${plan.replacements.size}")
+                        Text("To skip: ${plan.skips.size}")
+                        Text("To quarantine: ${plan.deletions.size}")
+                        Text("Data to transfer: ${formatBytes(plan.totalSize)}")
+                        Text("Estimated time: ${plan.estimatedSeconds}s")
+                        Spacer(Modifier.height(12.dp))
+                        val shownItems = if (showAllPlanItems) plan.items else plan.items.take(10)
+                        shownItems.forEach { item ->
+                            Text("${planActionLabel(item.action)} ${item.path}", fontSize = 12.sp)
+                        }
+                        if (plan.items.size > 10) {
+                            TextButton(onClick = { showAllPlanItems = !showAllPlanItems }) {
+                                Text(if (showAllPlanItems) "SHOW LESS" else "SHOW ALL (${plan.items.size})")
+                            }
+                        }
+                        if (mirrorMode) {
+                            Spacer(Modifier.height(12.dp))
+                            Text("This will quarantine ${plan.deletions.size} destination item(s).")
+                            OutlinedTextField(
+                                value = mirrorDeleteConfirmation,
+                                onValueChange = { mirrorDeleteConfirmation = it },
+                                label = { Text("Type DELETE to confirm") },
+                                singleLine = true
+                            )
+                        }
                     }
-                )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
                     showPreview = false
                     runSync()
-                }) { Text(if (mirrorMode) "CONFIRM MIRROR" else "START SYNC") }
+                }, enabled = plan != null && (!mirrorMode || mirrorDeleteConfirmation == "DELETE")) {
+                    Text(if (mirrorMode) "START MIRROR" else "START SYNC")
+                }
             },
             dismissButton = { TextButton(onClick = { showPreview = false }) { Text("CANCEL") } }
         )
@@ -290,7 +353,7 @@ fun FolderSyncDashboard() {
                 syncProgress = syncProgress,
                 onSourceClick = { sourcePicker.launch(null) },
                 onDestinationClick = { destinationPicker.launch(null) },
-                onSyncClick = { showPreview = true },
+                onSyncClick = { preparePreview() },
                 onCancelClick = { syncJob?.cancel() }
             )
             AppScreen.History -> HistoryScreen(Modifier.padding(padding), history)
@@ -300,6 +363,13 @@ fun FolderSyncDashboard() {
                 onMirrorModeChange = {
                     mirrorMode = it
                     preferences.edit { putBoolean(MIRROR_KEY, it) }
+                },
+                onUndoMirror = {
+                    scope.launch {
+                        val restored = SyncEngine(context).undoLastMirrorSync()
+                        syncStatus = if (restored > 0) "Restored $restored quarantined item(s)." else "No mirror quarantine available to undo."
+                        showMessage(syncStatus)
+                    }
                 }
             )
         }
@@ -417,7 +487,12 @@ private fun HistoryScreen(modifier: Modifier, history: List<SyncHistoryEntry>) {
 }
 
 @Composable
-private fun SettingsScreen(modifier: Modifier, mirrorMode: Boolean, onMirrorModeChange: (Boolean) -> Unit) {
+private fun SettingsScreen(
+    modifier: Modifier,
+    mirrorMode: Boolean,
+    onMirrorModeChange: (Boolean) -> Unit,
+    onUndoMirror: () -> Unit
+) {
     Column(modifier.fillMaxSize().background(DarkBackground).verticalScroll(rememberScrollState()).padding(20.dp)) {
         Text("Settings", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(20.dp))
@@ -433,6 +508,10 @@ private fun SettingsScreen(modifier: Modifier, mirrorMode: Boolean, onMirrorMode
                 }
                 Switch(checked = mirrorMode, onCheckedChange = onMirrorModeChange)
             }
+        }
+        Spacer(Modifier.height(12.dp))
+        Button(onClick = onUndoMirror, modifier = Modifier.fillMaxWidth()) {
+            Text("UNDO LAST MIRROR SYNC")
         }
         Spacer(Modifier.height(12.dp))
         Text("Scheduled synchronization, notifications and appearance options are not implemented yet.", color = SecondaryText)
@@ -540,3 +619,19 @@ private fun saveHistory(preferences: android.content.SharedPreferences, history:
 
 private fun formatTimestamp(timestamp: Long): String =
     SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault()).format(Date(timestamp))
+
+private fun planActionLabel(action: SyncPlanAction): String = when (action) {
+    SyncPlanAction.COPY -> "COPY"
+    SyncPlanAction.REPLACE -> "REPLACE"
+    SyncPlanAction.SKIP -> "SKIP"
+    SyncPlanAction.DELETE -> "QUARANTINE"
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kib = bytes / 1024.0
+    if (kib < 1024) return "%.1f KiB".format(kib)
+    val mib = kib / 1024.0
+    if (mib < 1024) return "%.1f MiB".format(mib)
+    return "%.1f GiB".format(mib / 1024.0)
+}
