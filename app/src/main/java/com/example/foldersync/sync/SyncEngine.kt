@@ -2,10 +2,13 @@ package com.example.foldersync.sync
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.security.MessageDigest
@@ -48,7 +51,9 @@ data class SyncResult(
 class SyncEngine(private val context: Context) {
     companion object {
         private const val TRASH_FOLDER = ".foldersync_trash"
-        private const val LAST_MIRROR_TRASH_KEY = "last_mirror_trash_uri"
+        private const val LAST_MIRROR_DESTINATION_KEY = "last_mirror_destination_uri"
+        private const val LAST_MIRROR_TRASH_KEY = "last_mirror_trash_name"
+        private val syncMutex = Mutex()
     }
 
     private var copied = 0
@@ -109,8 +114,9 @@ class SyncEngine(private val context: Context) {
                 when {
                     destinationEntry == null -> items += SyncPlanItem(SyncPlanAction.COPY, path, sourceEntry.length())
                     !destinationEntry.isFile -> items += SyncPlanItem(SyncPlanAction.REPLACE, path, sourceEntry.length())
-                    sourceEntry.length() == destinationEntry.length() &&
-                        sha256(sourceEntry) == sha256(destinationEntry) ->
+                    sourceEntry.length() != destinationEntry.length() ->
+                        items += SyncPlanItem(SyncPlanAction.REPLACE, path, sourceEntry.length())
+                    sha256(sourceEntry) == sha256(destinationEntry) ->
                         items += SyncPlanItem(SyncPlanAction.SKIP, path, sourceEntry.length())
                     else -> items += SyncPlanItem(SyncPlanAction.REPLACE, path, sourceEntry.length())
                 }
@@ -124,28 +130,39 @@ class SyncEngine(private val context: Context) {
     }
 
     suspend fun undoLastMirrorSync(): Int = withContext(Dispatchers.IO) {
-        val uri = context.getSharedPreferences("folder_sync_preferences", Context.MODE_PRIVATE)
-            .getString(LAST_MIRROR_TRASH_KEY, null)?.let(Uri::parse) ?: return@withContext 0
-        val trash = DocumentFile.fromSingleUri(context, uri) ?: return@withContext 0
+        val prefs = context.getSharedPreferences("folder_sync_preferences", Context.MODE_PRIVATE)
+        val destinationUri = prefs.getString(LAST_MIRROR_DESTINATION_KEY, null)?.let(Uri::parse)
+            ?: return@withContext 0
+        val trashName = prefs.getString(LAST_MIRROR_TRASH_KEY, null)
+            ?: return@withContext 0
+        val destination = DocumentFile.fromTreeUri(context, destinationUri)
+            ?: return@withContext 0
+        val trashRoot = destination.findFile(TRASH_FOLDER)
+            ?: return@withContext 0
+        val trash = trashRoot.findFile(trashName.substringAfter("$TRASH_FOLDER/"))
+            ?: return@withContext 0
         if (!trash.exists() || !trash.isDirectory) return@withContext 0
-        val parent = trash.parentFile?.parentFile ?: return@withContext 0
         var restored = 0
         trash.listFiles().forEach { entry ->
-            val target = parent.findFile(entry.name ?: return@forEach)
+            val target = destination.findFile(entry.name ?: return@forEach)
             if (entry.isDirectory) {
-                val targetDirectory = target?.takeIf { it.isDirectory } ?: parent.createDirectory(entry.name!!)
+                val targetDirectory = target?.takeIf { it.isDirectory } ?: destination.createDirectory(entry.name!!)
                 if (targetDirectory != null) {
                     restored += restoreEntry(entry, targetDirectory)
                 }
             } else {
-                val targetFile = if (target?.isFile == true) target else parent.createFile(entry.type ?: "application/octet-stream", entry.name!!)
+                val targetFile = if (target?.isFile == true) target else destination.createFile(entry.type ?: "application/octet-stream", entry.name!!)
                 if (targetFile != null) {
                     copyFile(entry, targetFile)
                     restored++
                 }
             }
         }
-        trash.delete()
+        if (trash.delete() && trashRoot.listFiles().isEmpty()) trashRoot.delete()
+        prefs.edit()
+            .remove(LAST_MIRROR_DESTINATION_KEY)
+            .remove(LAST_MIRROR_TRASH_KEY)
+            .apply()
         restored
     }
 
@@ -175,7 +192,8 @@ class SyncEngine(private val context: Context) {
         destinationUri: Uri,
         mirrorMode: Boolean = false,
         onProgress: suspend (SyncProgress) -> Unit
-    ): SyncResult = withContext(Dispatchers.IO) {
+    ): SyncResult = syncMutex.withLock {
+        withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         copied = 0
         replaced = 0
@@ -199,19 +217,21 @@ class SyncEngine(private val context: Context) {
             throw IllegalArgumentException("Destination folder is not available.")
         }
 
-        scanAndSync(source, destination, mirrorMode, onProgress)
+        scanAndSync(source, destination, onProgress)
+        if (mirrorMode) {
+            quarantineMirrorEntries(destination, source.listFiles().mapNotNull { it.name }.toSet(), destinationUri)
+        }
         SyncResult(copied, replaced, skipped, failed, errors.toList())
+        }
     }
 
     private suspend fun scanAndSync(
         source: DocumentFile,
         destination: DocumentFile,
-        mirrorMode: Boolean,
         onProgress: suspend (SyncProgress) -> Unit
     ) {
         currentCoroutineContext().ensureActive()
         val destinationChildren = destination.listFiles().associateBy { it.name }
-        val sourceNames = source.listFiles().mapNotNull { it.name }.toSet()
 
         source.listFiles().forEach { sourceEntry ->
             currentCoroutineContext().ensureActive()
@@ -227,7 +247,7 @@ class SyncEngine(private val context: Context) {
                     recordFailure("$name: destination entry is not a folder.")
                     publishProgress(name, onProgress)
                 } else {
-                    scanAndSync(sourceEntry, destinationDirectory, mirrorMode, onProgress)
+                    scanAndSync(sourceEntry, destinationDirectory, onProgress)
                 }
             } else if (sourceEntry.isFile) {
                 publishProgress(name, onProgress)
@@ -235,12 +255,9 @@ class SyncEngine(private val context: Context) {
             }
         }
 
-        if (mirrorMode) {
-            quarantineMirrorEntries(destination, sourceNames)
-        }
     }
 
-    private fun quarantineMirrorEntries(destination: DocumentFile, sourceNames: Set<String>) {
+    private fun quarantineMirrorEntries(destination: DocumentFile, sourceNames: Set<String>, destinationUri: Uri) {
         val entries = destination.listFiles().filter {
             val name = it.name
             name != null && name !in sourceNames && name != TRASH_FOLDER
@@ -266,7 +283,8 @@ class SyncEngine(private val context: Context) {
         }
         if (allQuarantined) {
             context.getSharedPreferences("folder_sync_preferences", Context.MODE_PRIVATE).edit()
-                .putString(LAST_MIRROR_TRASH_KEY, quarantine.uri.toString())
+                .putString(LAST_MIRROR_DESTINATION_KEY, destinationUri.toString())
+                .putString(LAST_MIRROR_TRASH_KEY, "$TRASH_FOLDER/${quarantine.name}")
                 .apply()
         }
     }
@@ -303,13 +321,9 @@ class SyncEngine(private val context: Context) {
             } else if (!destinationEntry.isFile) {
                 throw IOException("Destination $name is not a file.")
             } else {
-                val sourceHash = sha256(source)
-                    ?: throw IOException("Could not read source file.")
-                val destinationHash = sha256(destinationEntry)
-                    ?: throw IOException("Could not read destination file.")
-                val differs = source.length() != destinationEntry.length() ||
-                    sourceHash != destinationHash
-                if (!differs) {
+                val sourceHash = if (source.length() == destinationEntry.length()) sha256(source) else null
+                val destinationHash = if (sourceHash != null) sha256(destinationEntry) else null
+                if (sourceHash != null && sourceHash == destinationHash) {
                     skipped++
                 } else {
                     replaceAndVerify(source, destinationEntry)
@@ -340,11 +354,8 @@ class SyncEngine(private val context: Context) {
     private fun replaceAndVerify(source: DocumentFile, destination: DocumentFile) {
         val sourceHash = sha256(source)
         val backup = destination.parentFile?.createFile("application/octet-stream", ".foldersync-${destination.name}")
-
+        if (backup != null) copyFile(destination, backup)
         try {
-            if (backup != null) {
-                copyFile(destination, backup)
-            }
             context.contentResolver.openInputStream(source.uri)?.use { input ->
                 context.contentResolver.openOutputStream(destination.uri, "wt")?.use { output ->
                     input.copyTo(output)
@@ -354,17 +365,17 @@ class SyncEngine(private val context: Context) {
             if (sha256(destination) != sourceHash) {
                 throw IOException("Replacement failed verification.")
             }
+            backup?.delete()
         } catch (e: Exception) {
             if (backup != null && backup.exists()) {
                 try {
                     copyFile(backup, destination)
+                    backup.delete()
                 } catch (_: Exception) {
                     // Preserve the backup if restoration is not possible.
                 }
             }
             throw e
-        } finally {
-            backup?.delete()
         }
     }
 
@@ -410,8 +421,9 @@ class SyncEngine(private val context: Context) {
     }
 
     private fun foldersOverlap(first: Uri, second: Uri): Boolean {
-        val a = first.toString().trimEnd('/')
-        val b = second.toString().trimEnd('/')
-        return a != b && (a.startsWith("$b/") || b.startsWith("$a/"))
+        if (first.authority != second.authority) return false
+        val a = try { DocumentsContract.getTreeDocumentId(first) } catch (_: Exception) { return false }
+        val b = try { DocumentsContract.getTreeDocumentId(second) } catch (_: Exception) { return false }
+        return FolderUriOverlap.documentIdsOverlap(first.authority, a, second.authority, b)
     }
 }

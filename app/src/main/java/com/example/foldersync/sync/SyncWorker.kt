@@ -24,7 +24,7 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             ?: return Result.failure()
         val destinationUri = prefs.getString("destination_folder", null)?.toUri()
             ?: return Result.failure()
-        val mirrorMode = prefs.getBoolean("mirror_mode", false)
+        val mirrorMode = false
 
         setForeground(createForegroundInfo("Starting sync"))
         return try {
@@ -40,7 +40,20 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
                     )
                 )
             }
-            if (result.failed == 0) Result.success() else Result.retry()
+            if (result.failed == 0) {
+                Result.success()
+            } else {
+                val permanent = result.errors.any {
+                    it.contains("permission", ignoreCase = true) ||
+                        it.contains("available", ignoreCase = true) ||
+                        it.contains("access", ignoreCase = true)
+                }
+                if (permanent) Result.failure() else Result.retry()
+            }
+        } catch (_: IllegalArgumentException) {
+            Result.failure()
+        } catch (_: SecurityException) {
+            Result.failure()
         } catch (_: Exception) {
             Result.retry()
         }

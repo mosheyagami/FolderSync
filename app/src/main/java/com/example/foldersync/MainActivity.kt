@@ -8,6 +8,7 @@
     import android.os.Build
     import android.os.Bundle
     import android.provider.OpenableColumns
+    import android.provider.DocumentsContract
     import android.widget.Toast
     import androidx.activity.ComponentActivity
     import androidx.activity.compose.rememberLauncherForActivityResult
@@ -77,6 +78,7 @@
     import com.example.foldersync.sync.SyncPlan
     import com.example.foldersync.sync.SyncPlanAction
     import com.example.foldersync.sync.SyncEngine
+    import com.example.foldersync.sync.FolderUriOverlap
     import com.example.foldersync.sync.SyncScheduler
     import com.example.foldersync.ui.theme.FolderSyncTheme
     import kotlinx.coroutines.Job
@@ -184,7 +186,7 @@
         var destinationUri by remember {
             mutableStateOf(preferences.getString(DESTINATION_KEY, null)?.toUri()?.takeIf { hasWritePermission(context, it) })
         }
-        var mirrorMode by remember { mutableStateOf(preferences.getBoolean(MIRROR_KEY, false)) }
+        var mirrorMode by remember { mutableStateOf(false) }
         var scheduledSync by remember { mutableStateOf(preferences.getBoolean(SCHEDULED_SYNC_KEY, false)) }
         var isSyncing by remember { mutableStateOf(false) }
         var syncStatus by remember { mutableStateOf(initialStatus(sourceUri, destinationUri)) }
@@ -608,9 +610,13 @@
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("Mirror mode", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
-                        Text("Delete destination entries absent from source after confirmation.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                        Text(
+                            "Temporarily unavailable while overlap and Undo are verified.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 12.sp
+                        )
                     }
-                    Switch(checked = mirrorMode, onCheckedChange = onMirrorModeChange)
+                    Switch(checked = false, enabled = false, onCheckedChange = onMirrorModeChange)
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -692,9 +698,10 @@
 
     private fun foldersOverlap(first: Uri?, second: Uri?): Boolean {
         if (first == null || second == null) return false
-        val a = first.toString().trimEnd('/')
-        val b = second.toString().trimEnd('/')
-        return a != b && (a.startsWith("$b/") || b.startsWith("$a/"))
+        if (first.authority != second.authority) return false
+        val a = try { DocumentsContract.getTreeDocumentId(first) } catch (_: Exception) { return false }
+        val b = try { DocumentsContract.getTreeDocumentId(second) } catch (_: Exception) { return false }
+        return FolderUriOverlap.documentIdsOverlap(first.authority, a, second.authority, b)
     }
 
     private fun loadHistory(preferences: android.content.SharedPreferences): List<SyncHistoryEntry> {

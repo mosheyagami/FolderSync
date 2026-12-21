@@ -24,6 +24,11 @@ The master product blueprint is the canonical Level 1 product source. Engineerin
 - Source files are never deleted.
 - Folder structure is preserved.
 - Large files are streamed rather than loaded wholly into memory.
+- Files are compared by size before SHA-256 hashes are read.
+- A SHA-256 mismatch or size mismatch is replaced and verified after copying.
+- Mirror deletions are moved into a destination-root `.foldersync_trash/` quarantine instead of being permanently deleted immediately.
+- Scheduled sync is managed by WorkManager and is not restricted to an active network connection.
+- Mirror mode is currently disabled while overlap and Undo safety are verified.
 
 ## Build
 
